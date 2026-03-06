@@ -1,0 +1,17 @@
+#!/bin/sh
+# qorg - search your Org files from the command line
+# Requires Emacs 29+ with native SQLite support
+
+QORG_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Encode args as elisp list to avoid Emacs intercepting flags like --full
+ARGS="("
+for arg in "$@"; do
+  escaped=$(printf '%s' "$arg" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  ARGS="$ARGS \"$escaped\""
+done
+ARGS="$ARGS)"
+
+exec emacs --batch -Q \
+  -L "$QORG_DIR" \
+  --eval "(progn (require 'qorg) (setq command-line-args-left '$ARGS) (qorg-cli))"

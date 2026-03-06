@@ -731,5 +731,170 @@ QUERY is the initial search term."
       (org-reveal)
       (org-fold-show-entry))))
 
+;;; CLI interface
+
+(defun qorg--cli-load-config ()
+  "Load user config for CLI usage.
+Looks for ~/.config/qorg/config.el or ~/.qorg.el."
+  (let ((xdg (expand-file-name "qorg/config.el"
+                                (or (getenv "XDG_CONFIG_HOME") "~/.config")))
+        (home (expand-file-name "~/.qorg.el")))
+    (cond ((file-exists-p xdg) (load xdg nil t))
+          ((file-exists-p home) (load home nil t)))))
+
+(defun qorg--cli-search (args)
+  "Handle CLI search command with ARGS."
+  (let* ((format "json")
+         (limit 20)
+         (source nil)
+         (query-parts nil))
+    ;; Parse flags
+    (while args
+      (pcase (car args)
+        ((or "-n" "--limit")
+         (setq args (cdr args))
+         (setq limit (string-to-number (car args))))
+        ((or "-c" "--collection")
+         (setq args (cdr args))
+         (setq source (car args)))
+        ((or "-f" "--format")
+         (setq args (cdr args))
+         (setq format (car args)))
+        ("--full"
+         (setq format "full"))
+        (_
+         (push (car args) query-parts)))
+      (setq args (cdr args)))
+    (let ((query (string-join (nreverse query-parts) " ")))
+      (when (string-empty-p query)
+        (princ "Usage: qorg search <query> [-n limit] [-c collection] [-f json|full]\n")
+        (kill-emacs 1))
+      (pcase format
+        ("json"
+         (princ (qorg-search-json query limit source))
+         (princ "\n"))
+        ("full"
+         (let ((results (qorg--fts-query query limit source)))
+           (dolist (row results)
+             (let ((file (nth 2 row))
+                   (heading-path (nth 3 row))
+                   (tags (nth 5 row))
+                   (score (qorg--format-score (nth 9 row)))
+                   (context (qorg--context-for-source (nth 1 row))))
+               (princ (format "--- %s  %d%%\n" heading-path score))
+               (princ (format "File: %s\n" file))
+               (when (and tags (not (string-empty-p tags)))
+                 (princ (format "Tags: :%s:\n" tags)))
+               (when (and context (not (string-empty-p context)))
+                 (princ (format "Context: %s\n" context)))
+               ;; Fetch full content
+               (let ((content-row (sqlite-select
+                                   (qorg--db)
+                                   "SELECT content FROM chunks WHERE id = ?"
+                                   (list (nth 0 row)))))
+                 (when content-row
+                   (princ "\n")
+                   (princ (caar content-row))
+                   (princ "\n")))
+               (princ "\n")))))
+        (_
+         (princ (format "Unknown format: %s\n" format))
+         (kill-emacs 1))))))
+
+(defun qorg--cli-get (args)
+  "Handle CLI get command with ARGS."
+  (let ((id-or-file (car args)))
+    (unless id-or-file
+      (princ "Usage: qorg get <id-or-file>\n")
+      (kill-emacs 1))
+    (let ((result (qorg-get id-or-file)))
+      (if result
+          (progn
+            (princ (json-encode result))
+            (princ "\n"))
+        (princ (format "Not found: %s\n" id-or-file))
+        (kill-emacs 1)))))
+
+(defun qorg--cli-status ()
+  "Handle CLI status command."
+  (let* ((db (qorg--db))
+         (sources (sqlite-select db "SELECT name, path FROM sources"))
+         (chunk-count (caar (sqlite-select db "SELECT COUNT(*) FROM chunks")))
+         (file-count (caar (sqlite-select db "SELECT COUNT(DISTINCT file) FROM chunks")))
+         (context-count (caar (sqlite-select db "SELECT COUNT(*) FROM contexts"))))
+    (princ (format "%d chunks from %d files across %d sources\n"
+                   chunk-count file-count (length sources)))
+    (dolist (src sources)
+      (let ((src-count (caar (sqlite-select
+                              db "SELECT COUNT(*) FROM chunks WHERE source = ?"
+                              (list (car src))))))
+        (princ (format "  %s: %s (%d chunks)\n"
+                       (car src) (cadr src) src-count))))
+    (when (> context-count 0)
+      (princ (format "\n%d contexts configured\n" context-count)))))
+
+(defun qorg--cli-index ()
+  "Handle CLI index command."
+  (qorg-index))
+
+(defun qorg--cli-context (args)
+  "Handle CLI context subcommands with ARGS."
+  (pcase (car args)
+    ("add"
+     (let ((path (nth 1 args))
+           (desc (nth 2 args)))
+       (unless (and path desc)
+         (princ "Usage: qorg context add <path> <description>\n")
+         (kill-emacs 1))
+       (qorg-context-add path desc)))
+    ("rm"
+     (let ((path (nth 1 args)))
+       (unless path
+         (princ "Usage: qorg context rm <path>\n")
+         (kill-emacs 1))
+       (qorg-context-remove path)))
+    ("list"
+     (let ((rows (sqlite-select (qorg--db)
+                                "SELECT path_pattern, description FROM contexts
+                                 ORDER BY path_pattern")))
+       (if (null rows)
+           (princ "No contexts configured.\n")
+         (dolist (row rows)
+           (princ (format "%s\n  %s\n" (car row) (cadr row)))))))
+    (_
+     (princ "Usage: qorg context {add|rm|list}\n")
+     (kill-emacs 1))))
+
+(defun qorg-cli ()
+  "Entry point for CLI usage."
+  (qorg--cli-load-config)
+  (let* ((args command-line-args-left)
+         (cmd (car args))
+         (rest (cdr args)))
+    ;; Prevent Emacs from processing our args
+    (setq command-line-args-left nil)
+    (pcase cmd
+      ("search"  (qorg--cli-search rest))
+      ("get"     (qorg--cli-get rest))
+      ("index"   (qorg--cli-index))
+      ("status"  (qorg--cli-status))
+      ("context" (qorg--cli-context rest))
+      (_
+       (princ "qorg - search your Org files\n\n")
+       (princ "Commands:\n")
+       (princ "  search <query>     BM25 full-text search (JSON output)\n")
+       (princ "    -n <num>           Number of results (default: 20)\n")
+       (princ "    -c <collection>    Restrict to a collection\n")
+       (princ "    -f json|full       Output format (default: json)\n")
+       (princ "    --full             Show full document content\n")
+       (princ "  get <id>           Retrieve a chunk by ID\n")
+       (princ "  index              Index all configured sources\n")
+       (princ "  status             Show index statistics\n")
+       (princ "  context add|rm|list  Manage context descriptions\n")
+       (princ "\nConfig: ~/.config/qorg/config.el or ~/.qorg.el\n")
+       (princ "  (setq qorg-sources '((\"notes\" . \"~/org/\")))\n")))
+    (qorg-close-db)
+    (kill-emacs 0)))
+
 (provide 'qorg)
 ;;; qorg.el ends here
